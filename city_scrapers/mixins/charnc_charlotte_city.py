@@ -115,12 +115,36 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
         yield scrapy.Request(
             url=self.past_meetings_url,
             callback=self.parse,
+            errback=self._legistar_failed,
         )
 
     def parse(self, response):
         current_year = datetime.now().year
         self._pending_legistar_years = len(range(self.since_year, current_year + 1))
-        yield from super().parse(response)
+        for request in super().parse(response):
+            yield request.replace(errback=self._legistar_failed)
+
+    def _legistar_failed(self, failure):
+        """
+        A failed Legistar request (blocked, down, timed out) must not stop the
+        spider. Count the year as done and move on to the primary site.
+        """
+        request = failure.request
+        self.logger.warning(
+            "Legistar request failed: %s %s (%s)",
+            request.method,
+            request.url,
+            failure.getErrorMessage(),
+        )
+        if request.method == "GET":
+            # The initial calendar page failed, so no year requests were made.
+            self._pending_legistar_years = 0
+        else:
+            self._pending_legistar_years = max(0, self._pending_legistar_years - 1)
+
+        primary_request = self._start_primary_if_ready()
+        if primary_request:
+            yield primary_request
 
     def _start_primary_if_ready(self):
         """
@@ -131,9 +155,34 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
             return scrapy.Request(
                 url=self._build_primary_url(),
                 callback=self.parse_primary,
+                errback=self._primary_page_failed,
                 meta={"pageindex": 1},
             )
         return None
+
+    def _primary_page_failed(self, failure):
+        """Stop paging the primary site and still yield the Legistar meetings."""
+        self.logger.warning(
+            "Primary listing request failed: %s (%s)",
+            failure.request.url,
+            failure.getErrorMessage(),
+        )
+        self._primary_pages_done = True
+        yield from self._maybe_yield_unmatched()
+
+    def _primary_detail_failed(self, failure):
+        """
+        A failed detail page (e.g. a bot challenge 403) must still count as
+        finished. Otherwise _pending_details never reaches zero and the
+        Legistar meetings are never yielded.
+        """
+        self.logger.warning(
+            "Primary detail request failed: %s (%s)",
+            failure.request.url,
+            failure.getErrorMessage(),
+        )
+        self._pending_details -= 1
+        yield from self._maybe_yield_unmatched()
 
     def parse_primary(self, response):
         """
@@ -158,6 +207,7 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
             yield response.follow(
                 detail_url,
                 callback=self.parse_primary_detail,
+                errback=self._primary_detail_failed,
                 meta={"summary": summary},
             )
 
@@ -168,7 +218,10 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
         # repeats its last page instead of returning an empty terminating page.
         if response.css("div.list-item-container") and current_page < 50:
             yield scrapy.Request(
-                next_url, callback=self.parse_primary, meta={"pageindex": next_page}
+                next_url,
+                callback=self.parse_primary,
+                errback=self._primary_page_failed,
+                meta={"pageindex": next_page},
             )
         else:
             self._primary_pages_done = True
@@ -352,7 +405,10 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
         legistar_events = self._parse_legistar_events(response)
         self.parse_legistar(legistar_events)
 
-        next_requests = list(self._parse_next_page(response))
+        next_requests = [
+            request.replace(errback=self._legistar_failed)
+            for request in self._parse_next_page(response)
+        ]
         if next_requests:
             yield from next_requests
             return

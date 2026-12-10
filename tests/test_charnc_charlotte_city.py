@@ -2,6 +2,7 @@ from datetime import datetime
 from os.path import dirname, join
 
 import pytest
+import scrapy
 from city_scrapers_core.constants import BOARD, CITY_COUNCIL, COMMITTEE, NOT_CLASSIFIED
 from city_scrapers_core.utils import file_response
 from freezegun import freeze_time
@@ -320,3 +321,81 @@ def test_primary_detail_airport_neighborhood_committee_meeting(
         item["id"] == "charnc_project_public_meetings/202612171800/x/"
         "airport_neighborhood_committee_anc_meeting"
     )
+
+
+class _FakeFailure:
+    """Minimal stand-in for a twisted Failure passed to an errback."""
+
+    def __init__(self, request):
+        self.request = request
+
+    def getErrorMessage(self):
+        return "403 Forbidden"
+
+
+def _committee_spider_with_legistar_meeting():
+    spider = CharlotteCityCouncilCommitteeMeetingsSpider()
+    spider._legistar_by_start[datetime(2026, 3, 2, 12, 0)].append(
+        {
+            "title": "Housing Council Committee",
+            "location": {
+                "name": "Room 267",
+                "address": spider.default_legistar_address,
+            },
+            "links": [],
+            "source": spider.past_meetings_url,
+        }
+    )
+    return spider
+
+
+def test_start_request_has_legistar_errback():
+    spider = CharlotteCityCouncilCommitteeMeetingsSpider()
+    request = next(iter(spider.start_requests()))
+    assert request.errback == spider._legistar_failed
+
+
+def test_blocked_legistar_still_starts_primary():
+    """A 403 on the first Legistar page must not end the crawl with zero
+    requests. This is how all Charlotte city spiders went empty in Dec 2026."""
+    spider = CharlotteCityCouncilCommitteeMeetingsSpider()
+    request = next(iter(spider.start_requests()))
+    results = list(spider._legistar_failed(_FakeFailure(request)))
+    assert len(results) == 1
+    assert results[0].callback == spider.parse_primary
+    assert results[0].errback == spider._primary_page_failed
+    assert "City%20Council%20Committee%20Meeting" in results[0].url
+
+
+def test_failed_legistar_year_waits_for_other_years():
+    spider = CharlotteCityCouncilCommitteeMeetingsSpider()
+    spider._pending_legistar_years = 2
+    post = scrapy.Request(spider.past_meetings_url, method="POST")
+    assert list(spider._legistar_failed(_FakeFailure(post))) == []
+    results = list(spider._legistar_failed(_FakeFailure(post)))
+    assert len(results) == 1
+    assert results[0].callback == spider.parse_primary
+
+
+def test_failed_detail_pages_still_yield_legistar_meetings():
+    """Detail pages behind a bot challenge used to leave _pending_details above
+    zero forever, so Legistar meetings were never yielded."""
+    spider = _committee_spider_with_legistar_meeting()
+    spider._primary_pages_done = True
+    spider._pending_details = 2
+    detail = scrapy.Request("https://www.charlottenc.gov/Events-directory/Housing")
+    with freeze_time("2026-03-31"):
+        assert list(spider._primary_detail_failed(_FakeFailure(detail))) == []
+        items = list(spider._primary_detail_failed(_FakeFailure(detail)))
+    assert len(items) == 1
+    assert items[0]["title"] == "Housing Council Committee"
+    assert items[0]["start"] == datetime(2026, 3, 2, 12, 0)
+
+
+def test_failed_primary_listing_still_yields_legistar_meetings():
+    spider = _committee_spider_with_legistar_meeting()
+    listing = scrapy.Request(spider._build_primary_url())
+    with freeze_time("2026-03-31"):
+        items = list(spider._primary_page_failed(_FakeFailure(listing)))
+    assert len(items) == 1
+    assert spider._primary_pages_done is True

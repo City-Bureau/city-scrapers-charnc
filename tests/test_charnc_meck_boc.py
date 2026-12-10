@@ -20,6 +20,7 @@ from datetime import datetime
 from os.path import dirname, join
 
 import pytest
+import scrapy
 from city_scrapers_core.constants import (
     ADVISORY_COMMITTEE,
     BOARD,
@@ -952,14 +953,16 @@ def test_parse_empty_data_array():
 
 
 def test_parse_legistar_invalid_json():
-    """Invalid JSON from Legistar must log and not add any events."""
+    """Invalid JSON from Legistar must not add events, but the calendar scrape
+    still continues."""
     s = CharncMeckBocSpider()
     response = TextResponse(
         url="https://webapi.legistar.com/v1/mecklenburg/events?%24top=1000&%24skip=0",
         body=b"not valid json",
     )
     result = list(s._parse_legistar(response, skip=0))
-    assert result == []
+    assert len(result) == 1
+    assert "calendar.mecknc.gov" in result[0].url
     assert s.legistar_events == []
 
 
@@ -1165,6 +1168,70 @@ def test_legistar_pagination_accumulates():
     page2 = _legistar_response(num_events=5, skip=s.legistar_page_size)
     list(s._parse_legistar(page2, skip=s.legistar_page_size))
     assert len(s.legistar_events) == s.legistar_page_size + 5
+
+
+class _FakeFailure:
+    """Minimal stand-in for twisted Failure, as passed to errbacks."""
+
+    def __init__(self, url):
+        self.request = scrapy.Request(url)
+
+    def getErrorMessage(self):
+        return "403 Forbidden"
+
+
+def test_start_request_has_legistar_errback():
+    s = CharncMeckBocSpider()
+    req = next(iter(s.start_requests()))
+    assert req.errback == s._legistar_failed
+
+
+def test_legistar_failure_continues_to_calendar():
+    """A blocked or failed Legistar API (e.g. 403) must not stop the calendar
+    scrape. This is what made the spider scrape zero meetings in Dec 2026."""
+    s = CharncMeckBocSpider()
+    failure = _FakeFailure("https://webapi.legistar.com/v1/mecklenburg/events")
+    results = list(s._legistar_failed(failure))
+    assert len(results) == 1
+    assert "calendar.mecknc.gov" in results[0].url
+    assert results[0].callback == s.parse
+    assert results[0].errback == s._calendar_failed
+    assert s.legistar_events == []
+
+
+def test_legistar_failure_then_calendar_yields_meetings():
+    """With Legistar down, calendar meetings are still yielded, without links."""
+    with freeze_time("2026-04-09"):
+        s = CharncMeckBocSpider()
+        failure = _FakeFailure("https://webapi.legistar.com/v1/mecklenburg/events")
+        list(s._legistar_failed(failure))
+        items = [i for i in s.parse(test_response) if not isinstance(i, scrapy.Request)]
+    assert len(items) > 0
+    assert all(item["links"] == [] for item in items)
+
+
+def test_calendar_failure_yields_legistar_events():
+    """If the calendar request errors out, Legistar meetings are still yielded."""
+    with freeze_time("2026-04-09"):
+        s = CharncMeckBocSpider()
+        s.legistar_events = [
+            {
+                "EventId": 7,
+                "EventBodyName": "Board of Commissioners",
+                "EventDate": "2026-06-01T00:00:00",
+                "EventTime": "5:00 PM",
+                "EventLocation": None,
+                "EventAgendaFile": None,
+                "EventMinutesFile": None,
+                "EventVideoPath": None,
+                "EventComment": "",
+                "EventInSiteURL": None,
+            }
+        ]
+        failure = _FakeFailure("https://calendar.mecknc.gov/jsonapi/node/event")
+        items = list(s._calendar_failed(failure))
+    assert len(items) == 1
+    assert items[0]["title"] == "Board of Commissioners"
 
 
 def test_calendar_fallback_yields_legistar_events():

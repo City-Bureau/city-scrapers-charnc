@@ -103,8 +103,36 @@ class CharncMeckBocSpider(CityScrapersSpider):
             headers={"Accept": "application/json"},
             callback=self._parse_legistar,
             cb_kwargs={"skip": skip},
-            errback=self.handle_error,
+            errback=self._legistar_failed,
         )
+
+    def _calendar_request(self, url=None):
+        return scrapy.Request(
+            url or self.start_url.format(limit=self.primary_page_size),
+            headers={
+                "User-Agent": self._browser_ua,
+                "Accept": "application/vnd.api+json",
+            },
+            callback=self.parse,
+            errback=self._calendar_failed,
+            meta={"handle_httpstatus_list": [403]},
+        )
+
+    def _legistar_failed(self, failure):
+        """Legistar is only used for agenda/minutes links and Legistar-only
+        meetings, so a failed Legistar request shouldn't stop the calendar
+        scrape. Continue with whatever Legistar events loaded so far."""
+        self.handle_error(failure)
+        self.logger.warning(
+            "Legistar unavailable; continuing with calendar using %d Legistar events",
+            len(self.legistar_events),
+        )
+        yield self._calendar_request()
+
+    def _calendar_failed(self, failure):
+        """If the calendar request fails, still yield the Legistar meetings."""
+        self.handle_error(failure)
+        yield from self._yield_unmatched_legistar()
 
     def _parse_legistar(self, response, skip):
         try:
@@ -113,6 +141,7 @@ class CharncMeckBocSpider(CityScrapersSpider):
             self.logger.warning(
                 "Invalid JSON from Legistar (skip=%d): %s", skip, response.url
             )
+            yield self._calendar_request()
             return
 
         filtered = [
@@ -136,17 +165,7 @@ class CharncMeckBocSpider(CityScrapersSpider):
             self.logger.info(
                 "Legistar load complete: %d total events", len(self.legistar_events)
             )
-            url = self.start_url.format(limit=self.primary_page_size)
-            yield scrapy.Request(
-                url,
-                headers={
-                    "User-Agent": self._browser_ua,
-                    "Accept": "application/vnd.api+json",
-                },
-                callback=self.parse,
-                errback=self.handle_error,
-                meta={"handle_httpstatus_list": [403]},
-            )
+            yield self._calendar_request()
 
     def parse(self, response):
         if response.status == 403:
@@ -205,16 +224,7 @@ class CharncMeckBocSpider(CityScrapersSpider):
         if isinstance(next_href, dict):
             next_href = next_href.get("href")
         if next_href:
-            yield scrapy.Request(
-                next_href,
-                headers={
-                    "User-Agent": self._browser_ua,
-                    "Accept": "application/vnd.api+json",
-                },
-                callback=self.parse,
-                errback=self.handle_error,
-                meta={"handle_httpstatus_list": [403]},
-            )
+            yield self._calendar_request(next_href)
         else:
             # Last calendar page — yield Legistar events not matched to any
             # calendar event (e.g. meetings only listed on Legistar).
