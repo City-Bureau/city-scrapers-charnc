@@ -115,20 +115,16 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
         yield scrapy.Request(
             url=self.past_meetings_url,
             callback=self.parse,
-            errback=self._legistar_failed,
+            errback=self._legistar_initial_failed,
         )
 
     def parse(self, response):
         current_year = datetime.now().year
         self._pending_legistar_years = len(range(self.since_year, current_year + 1))
         for request in super().parse(response):
-            yield request.replace(errback=self._legistar_failed)
+            yield request.replace(errback=self._legistar_year_failed)
 
-    def _legistar_failed(self, failure):
-        """
-        A failed Legistar request (blocked, down, timed out) must not stop the
-        spider. Count the year as done and move on to the primary site.
-        """
+    def _log_legistar_failure(self, failure):
         request = failure.request
         self.logger.warning(
             "Legistar request failed: %s %s (%s)",
@@ -136,15 +132,32 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
             request.url,
             failure.getErrorMessage(),
         )
-        if request.method == "GET":
-            # The initial calendar page failed, so no year requests were made.
-            self._pending_legistar_years = 0
-        else:
-            self._pending_legistar_years = max(0, self._pending_legistar_years - 1)
 
+    def _legistar_initial_failed(self, failure):
+        """
+        The initial Legistar calendar page failed (blocked, down, timed out), so
+        no year requests were made. Move straight on to the primary site.
+        """
+        self._log_legistar_failure(failure)
+        self._pending_legistar_years = 0
         primary_request = self._start_primary_if_ready()
         if primary_request:
             yield primary_request
+
+    def _legistar_year_failed(self, failure):
+        """
+        A year or pagination request failed. Count only that year as done.
+        This errback is used instead of checking the HTTP method because
+        Scrapy retries a redirected POST as a GET that keeps the errback.
+        """
+        self._log_legistar_failure(failure)
+        self._legistar_year_done()
+        primary_request = self._start_primary_if_ready()
+        if primary_request:
+            yield primary_request
+
+    def _legistar_year_done(self):
+        self._pending_legistar_years = max(0, self._pending_legistar_years - 1)
 
     def _start_primary_if_ready(self):
         """
@@ -406,14 +419,14 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
         self.parse_legistar(legistar_events)
 
         next_requests = [
-            request.replace(errback=self._legistar_failed)
+            request.replace(errback=self._legistar_year_failed)
             for request in self._parse_next_page(response)
         ]
         if next_requests:
             yield from next_requests
             return
 
-        self._pending_legistar_years -= 1
+        self._legistar_year_done()
 
         primary_request = self._start_primary_if_ready()
         if primary_request:

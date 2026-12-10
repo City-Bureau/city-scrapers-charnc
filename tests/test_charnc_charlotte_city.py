@@ -352,7 +352,7 @@ def _committee_spider_with_legistar_meeting():
 def test_start_request_has_legistar_errback():
     spider = CharlotteCityCouncilCommitteeMeetingsSpider()
     request = next(iter(spider.start_requests()))
-    assert request.errback == spider._legistar_failed
+    assert request.errback == spider._legistar_initial_failed
 
 
 def test_blocked_legistar_still_starts_primary():
@@ -360,7 +360,7 @@ def test_blocked_legistar_still_starts_primary():
     requests. This is how all Charlotte city spiders went empty in Dec 2026."""
     spider = CharlotteCityCouncilCommitteeMeetingsSpider()
     request = next(iter(spider.start_requests()))
-    results = list(spider._legistar_failed(_FakeFailure(request)))
+    results = list(spider._legistar_initial_failed(_FakeFailure(request)))
     assert len(results) == 1
     assert results[0].callback == spider.parse_primary
     assert results[0].errback == spider._primary_page_failed
@@ -371,8 +371,8 @@ def test_failed_legistar_year_waits_for_other_years():
     spider = CharlotteCityCouncilCommitteeMeetingsSpider()
     spider._pending_legistar_years = 2
     post = scrapy.Request(spider.past_meetings_url, method="POST")
-    assert list(spider._legistar_failed(_FakeFailure(post))) == []
-    results = list(spider._legistar_failed(_FakeFailure(post)))
+    assert list(spider._legistar_year_failed(_FakeFailure(post))) == []
+    results = list(spider._legistar_year_failed(_FakeFailure(post)))
     assert len(results) == 1
     assert results[0].callback == spider.parse_primary
 
@@ -399,3 +399,47 @@ def test_failed_primary_listing_still_yields_legistar_meetings():
         items = list(spider._primary_page_failed(_FakeFailure(listing)))
     assert len(items) == 1
     assert spider._primary_pages_done is True
+
+
+def test_redirected_year_failure_only_ends_its_own_year():
+    """A year POST that gets a 302 is retried by Scrapy as a GET that keeps the
+    errback. Its failure must only count that one year as done, not look like a
+    failed initial request that skips the remaining years."""
+    from scrapy.downloadermiddlewares.redirect import RedirectMiddleware
+    from scrapy.http import HtmlResponse, Response
+    from scrapy.settings import Settings
+
+    spider = CharlotteCityCouncilCommitteeMeetingsSpider()
+    spider.since_year = 2025
+    calendar = HtmlResponse(
+        url=spider.past_meetings_url,
+        body=b'<input name="__VIEWSTATE" value="state">',
+        encoding="utf-8",
+    )
+    with freeze_time("2026-03-31"):
+        year_requests = list(spider.parse(calendar))
+    assert len(year_requests) == 2
+    assert spider._pending_legistar_years == 2
+
+    year_post = year_requests[0]
+    assert year_post.method == "POST"
+    redirect = Response(
+        spider.past_meetings_url,
+        status=302,
+        headers={"Location": "https://charlottenc.legistar.com/Error.aspx"},
+        request=year_post,
+    )
+    redirected = RedirectMiddleware(Settings()).process_response(
+        year_post, redirect, spider
+    )
+    assert redirected.method == "GET"
+
+    results = list(redirected.errback(_FakeFailure(redirected)))
+    assert results == []
+    assert spider._pending_legistar_years == 1
+    assert spider._primary_started is False
+
+    results = list(year_requests[1].errback(_FakeFailure(year_requests[1])))
+    assert len(results) == 1
+    assert results[0].callback == spider.parse_primary
+    assert spider._pending_legistar_years == 0
