@@ -2,6 +2,7 @@ from datetime import datetime
 from os.path import dirname, join
 
 import pytest
+import scrapy
 from city_scrapers_core.constants import BOARD, TENTATIVE
 from city_scrapers_core.utils import file_response
 from freezegun import freeze_time
@@ -470,3 +471,32 @@ def test_is_board_meeting_with_empty_title(spider):
     """Empty or None titles should return False."""
     assert spider._is_board_meeting("") is False
     assert spider._is_board_meeting(None) is False
+
+
+class _FakeFailure:
+    def __init__(self, url):
+        self.request = scrapy.Request(url)
+
+    def getErrorMessage(self):
+        return "403 Forbidden"
+
+
+def test_start_request_has_kickoff_errback(spider):
+    request = next(iter(spider.start_requests()))
+    assert request.errback == spider._kickoff_failed
+
+
+def test_blocked_kickoff_still_runs_boarddocs(spider, monkeypatch):
+    """A 403 on the cmsk12.org kickoff page must not stop the BoardDocs scrape.
+    This is why the spider scraped zero meetings from Dec 2026."""
+    fetched = []
+
+    def fake_fetch(request):
+        fetched.append(request.url)
+        return None
+
+    monkeypatch.setattr(spider, "_boarddocs_fetch", fake_fetch)
+    failure = _FakeFailure(spider.calendar_public_url)
+    assert list(spider._kickoff_failed(failure)) == []
+    assert len(fetched) == 1
+    assert "BD-GetMeetingsList" in fetched[0]
