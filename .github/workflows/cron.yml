@@ -61,6 +61,10 @@ jobs:
         env:
           PIPENV_DEFAULT_PYTHON_VERSION: ${{ env.PYTHON_VERSION }}
 
+      - name: Install Chromium for Playwright
+        # Charlotte spiders open Akamai-protected pages in headless Chromium
+        run: pipenv run playwright install --with-deps chromium
+
       - name: Run scrapers
         run: |
           export PYTHONPATH=$(pwd):$PYTHONPATH

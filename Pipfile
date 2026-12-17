@@ -13,6 +13,8 @@ python-dateutil = "*"
 icalendar = "*"
 azure-storage-blob = "*"
 curl-cffi = "*"
+playwright = "==1.58.0"
+scrapy-playwright = "==0.0.48"
 
 [dev-packages]
 freezegun = "*"
