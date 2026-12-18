@@ -1,7 +1,7 @@
 {
     "_meta": {
         "hash": {
-            "sha256": "8e89a58cddf14ae9059415c9dd0214b1a3ce180e16073a1b243ec0fc9b0d4bc3"
+            "sha256": "15c9dead83973c4beae68da9527df4110079d2e87156e6e44312fdede656c016"
         },
         "pipfile-spec": 6,
         "requires": {
@@ -718,18 +718,18 @@
         },
         "playwright": {
             "hashes": [
-                "sha256:185e0132578733d02802dfddfbbc35f42be23a45ff49ccae5081f25952238117",
-                "sha256:1e03be090e75a0fabbdaeab65ce17c308c425d879fa48bb1d7986f96bfad0b99",
-                "sha256:32ffe5c303901a13a0ecab91d1c3f74baf73b84f4bedbb6b935f5bc11cc98e1b",
-                "sha256:70c763694739d28df71ed578b9c8202bb83e8fe8fb9268c04dd13afe36301f71",
-                "sha256:8f9999948f1ab541d98812de25e3a8c410776aa516d948807140aff797b4bffa",
-                "sha256:96e3204aac292ee639edbfdef6298b4be2ea0a55a16b7068df91adac077cc606",
-                "sha256:a2bf639d0ce33b3ba38de777e08697b0d8f3dc07ab6802e4ac53fb65e3907af8",
-                "sha256:c95568ba1eda83812598c1dc9be60b4406dffd60b149bc1536180ad108723d6b"
+                "sha256:009588c2a7e499bc5a8b425b61fa65490968bbda9cd69e0cf2cff10f8304659a",
+                "sha256:35c6cc4589a5d00964a59d7b3e59641e0aac0c02f15479a7af77d20f6bc79597",
+                "sha256:372d55a6f1248fa1dd47599686980cb8fb5bbe6fcda59eab793eb657c11d8a9b",
+                "sha256:54f3b39f6eab832e33458c1dd7da0b5682aedab3b09ae731b5c59fa12fd2024e",
+                "sha256:93454322ade8c11d5d6c211bfd91bdfb9ffb4810e3e026371bcbc4bec1b7ee4c",
+                "sha256:9f7de4536088d12037c13a52b7ea34b59270b78926bb56935070597ffac6b1af",
+                "sha256:e9fcbffcf557a8620fdedd92491eb59a32d18e23d6f3b4f6214b952be324fe51",
+                "sha256:ff138c3a604f69911e9d42fd036e55c2a171e5616edf04c1e7f60a2a285540b0"
             ],
             "index": "pypi",
-            "markers": "python_version >= '3.9'",
-            "version": "==1.58.0"
+            "markers": "python_version >= '3.10'",
+            "version": "==1.61.0"
         },
         "protego": {
             "hashes": [

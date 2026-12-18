@@ -16,7 +16,7 @@ from collections import defaultdict
 from datetime import datetime
 from difflib import SequenceMatcher
 from html import unescape
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlparse
 from zoneinfo import ZoneInfo
 
 import scrapy
@@ -25,7 +25,6 @@ from city_scrapers_core.items import Meeting
 from city_scrapers_core.spiders import LegistarSpider
 from dateutil.parser import parse as dateparser
 from scrapy import signals
-from scrapy_playwright.page import PageMethod
 from twisted.python.failure import Failure
 
 # www.charlottenc.gov is behind Akamai: it answers Scrapy with 403, and its
@@ -83,6 +82,33 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
     # Legistar is fetched by Scrapy (LegistarSpider sets a browser User-Agent,
     # which Legistar requires). www.charlottenc.gov requests carry
     # meta["playwright"] (see _playwright_meta) and load in the browser.
+
+    def _should_abort_request(request):
+        """
+        Skip files the spider doesn't need, so each page loads faster.
+        Never block scripts from www.charlottenc.gov: Akamai's check runs
+        from there, and the real page only loads after it finishes.
+
+        scrapy-playwright calls this as a plain function (no self), so it
+        can't read class attributes: keep everything it needs inside it.
+        """
+        # Third-party scripts the page doesn't need for its meeting HTML
+        blocked_script_hosts = (
+            "googletagmanager.com",
+            "google-analytics.com",
+            "doubleclick.net",
+            "facebook.net",
+            "clarity.ms",
+            "youtube.com",
+            "onecloud.com",  # live chat widget
+        )
+        if request.resource_type in {"image", "stylesheet", "font", "media"}:
+            return True
+        if request.resource_type == "script":
+            host = urlparse(request.url).hostname or ""
+            return host.endswith(blocked_script_hosts)
+        return False
+
     custom_settings = {
         "ROBOTSTXT_OBEY": False,
         "FEED_EXPORT_ENCODING": "utf-8",
@@ -106,6 +132,7 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
         "PLAYWRIGHT_PROCESS_REQUEST_HEADERS": None,
         # Seconds between requests, to keep the load on the city's sites low
         "DOWNLOAD_DELAY": 5,
+        "PLAYWRIGHT_ABORT_REQUEST": _should_abort_request,
     }
     default_legistar_address = "600 East 4th Street, Charlotte, NC 28202"
 
@@ -272,15 +299,10 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
     def _playwright_meta(self, **meta):
         """
         Request meta that loads a www.charlottenc.gov page in the browser.
-        Built fresh for each request because scrapy-playwright stores results on
-        the PageMethod objects.
         """
         return {
             **meta,
             "playwright": True,
-            # Akamai's check page has no <h1>; wait until the browser has run
-            # the check and is on the real page
-            "playwright_page_methods": [PageMethod("wait_for_selector", "h1")],
         }
 
     def _primary_failed(self, failure):
