@@ -86,14 +86,15 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
     def _should_abort_request(request):
         """
         Skip files the spider doesn't need, so each page loads faster.
-        Never block scripts from www.charlottenc.gov: Akamai's check runs
-        from there, and the real page only loads after it finishes.
+        Never block www.charlottenc.gov itself: Akamai's check runs from
+        there, and the real page only loads after it finishes.
 
         scrapy-playwright calls this as a plain function (no self), so it
         can't read class attributes: keep everything it needs inside it.
         """
-        # Third-party scripts the page doesn't need for its meeting HTML
-        blocked_script_hosts = (
+        # Third-party hosts the meeting HTML doesn't need: analytics, ads,
+        # maps, embeds, chat. All their requests are skipped.
+        blocked_hosts = (
             "googletagmanager.com",
             "google-analytics.com",
             "doubleclick.net",
@@ -101,13 +102,17 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
             "clarity.ms",
             "youtube.com",
             "onecloud.com",  # live chat widget
+            "maps.googleapis.com",
+            "maps.gstatic.com",
+            "monsido.com",  # heatmaps / visitor analytics
+            "go-mpulse.net",  # Akamai mPulse page timing (not the bot check)
+            "siteimproveanalytics.com",
+            "siteimproveanalytics.io",
         )
         if request.resource_type in {"image", "stylesheet", "font", "media"}:
             return True
-        if request.resource_type == "script":
-            host = urlparse(request.url).hostname or ""
-            return host.endswith(blocked_script_hosts)
-        return False
+        host = urlparse(request.url).hostname or ""
+        return any(host == h or host.endswith("." + h) for h in blocked_hosts)
 
     custom_settings = {
         "ROBOTSTXT_OBEY": False,
