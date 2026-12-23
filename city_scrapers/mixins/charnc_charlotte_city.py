@@ -16,7 +16,7 @@ from collections import defaultdict
 from datetime import datetime
 from difflib import SequenceMatcher
 from html import unescape
-from urllib.parse import quote
+from urllib.parse import quote, urlencode, urlparse
 from zoneinfo import ZoneInfo
 
 import scrapy
@@ -24,6 +24,20 @@ from city_scrapers_core.constants import CANCELLED, NOT_CLASSIFIED
 from city_scrapers_core.items import Meeting
 from city_scrapers_core.spiders import LegistarSpider
 from dateutil.parser import parse as dateparser
+from scrapy import signals
+from twisted.python.failure import Failure
+
+# www.charlottenc.gov is behind Akamai: it answers Scrapy with 403, and its
+# event detail pages answer any non-browser client with a JavaScript check
+# (bm-verify). All www.charlottenc.gov pages are therefore loaded in headless
+# Chromium through scrapy-playwright, which runs the check like any visitor's
+# browser. All pages share one browser context, so after the first page the
+# check is already done and later pages load directly. Legistar is fetched by
+# Scrapy's normal downloader.
+
+
+class CharlotteCityError(Exception):
+    """A Charlotte source could not be read as expected."""
 
 
 class CharlotteCityMixinMeta(type):
@@ -65,21 +79,92 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
         "https://www.charlottenc.gov/City-Government/Council-Meetings/Upcoming-Meetings"
     )
     past_meetings_url = "https://charlottenc.legistar.com/Calendar.aspx"
+    # Legistar is fetched by Scrapy (LegistarSpider sets a browser User-Agent,
+    # which Legistar requires). www.charlottenc.gov requests carry
+    # meta["playwright"] (see _playwright_meta) and load in the browser.
+
+    def _should_abort_request(request):
+        """
+        Skip files the spider doesn't need, so each page loads faster.
+        Never block www.charlottenc.gov itself: Akamai's check runs from
+        there, and the real page only loads after it finishes.
+
+        scrapy-playwright calls this as a plain function (no self), so it
+        can't read class attributes: keep everything it needs inside it.
+        """
+        # Third-party hosts the meeting HTML doesn't need: analytics, ads,
+        # maps, embeds, chat. All their requests are skipped.
+        blocked_hosts = (
+            "googletagmanager.com",
+            "google-analytics.com",
+            "doubleclick.net",
+            "facebook.net",
+            "clarity.ms",
+            "youtube.com",
+            "onecloud.com",  # live chat widget
+            "maps.googleapis.com",
+            "maps.gstatic.com",
+            "monsido.com",  # heatmaps / visitor analytics
+            "go-mpulse.net",  # Akamai mPulse page timing (not the bot check)
+            "siteimproveanalytics.com",
+            "siteimproveanalytics.io",
+        )
+        if request.resource_type in {"image", "stylesheet", "font", "media"}:
+            return True
+        host = urlparse(request.url).hostname or ""
+        return any(host == h or host.endswith("." + h) for h in blocked_hosts)
+
     custom_settings = {
         "ROBOTSTXT_OBEY": False,
         "FEED_EXPORT_ENCODING": "utf-8",
+        # scrapy-playwright needs the asyncio reactor. Its download handler only
+        # uses the browser for requests with meta["playwright"]; all others
+        # (Legistar) go through Scrapy's normal downloader.
+        "TWISTED_REACTOR": "twisted.internet.asyncioreactor.AsyncioSelectorReactor",
+        "DOWNLOAD_HANDLERS": {
+            "http": "scrapy_playwright.handler.ScrapyPlaywrightDownloadHandler",
+            "https": "scrapy_playwright.handler.ScrapyPlaywrightDownloadHandler",
+        },
+        "PLAYWRIGHT_BROWSER_TYPE": "chromium",
+        "PLAYWRIGHT_LAUNCH_OPTIONS": {"headless": True},
+        # One page at a time, in one shared browser context
+        "PLAYWRIGHT_MAX_PAGES_PER_CONTEXT": 1,
+        # Milliseconds to load a page, including the check's redirect back to
+        # the real page
+        "PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT": 30000,
+        # Send the browser's own headers, not Scrapy's: Scrapy's User-Agent is
+        # Firefox (set for Legistar), which wouldn't match Chromium
+        "PLAYWRIGHT_PROCESS_REQUEST_HEADERS": None,
+        # Seconds between requests, to keep the load on the city's sites low
+        "DOWNLOAD_DELAY": 5,
+        "PLAYWRIGHT_ABORT_REQUEST": _should_abort_request,
     }
     default_legistar_address = "600 East 4th Street, Charlotte, NC 28202"
 
+    # Rolling scrape window: meetings from this many years before today through
+    # this many years after today. It moves forward with every run.
+    lookback_years = 2
+    lookahead_years = 1
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.since_year = 2023
+        # First Legistar year to request (LegistarSpider reads since_year)
+        self.since_year = self._start_cutoff().year
         self._legistar_by_start = defaultdict(list)
         self._pending_details = 0
         self._primary_pages_done = False
         self._unmatched_yielded = False
         self._pending_legistar_years = 0
         self._primary_started = False
+        self._problems = []
+        self._failed_requests = 0
+        self._failed_pages = 0
+
+    @classmethod
+    def from_crawler(cls, crawler, *args, **kwargs):
+        spider = super().from_crawler(crawler, *args, **kwargs)
+        crawler.signals.connect(spider._on_spider_closed, signal=signals.spider_closed)
+        return spider
 
     def _build_primary_url(self, pageindex=1):
         category = quote(self.category_label)
@@ -105,35 +190,182 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
 
         return dt.astimezone(tz)
 
+    def _now_local(self):
+        return datetime.now(ZoneInfo(self.timezone)).replace(tzinfo=None)
+
+    def _shift_years(self, dt, years):
+        """Shift a datetime by whole years, clamping Feb 29 to Feb 28."""
+        try:
+            return dt.replace(year=dt.year + years)
+        except ValueError:
+            return dt.replace(year=dt.year + years, day=28)
+
+    def _start_cutoff(self):
+        """Earliest meeting start to scrape: start of the day lookback_years ago."""
+        cutoff = self._shift_years(self._now_local(), -self.lookback_years)
+        return cutoff.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    def _end_cutoff(self):
+        """Latest meeting start to scrape: end of the day lookahead_years ahead."""
+        end = self._shift_years(self._now_local(), self.lookahead_years)
+        return end.replace(hour=23, minute=59, second=59, microsecond=0)
+
     def _is_within_scrape_range(self, dt):
         if not dt:
             return False
-        cutoff = self._localize_dt(datetime(self.since_year, 1, 1))
-        return self._localize_dt(dt) >= cutoff
+        local_dt = self._localize_dt(dt)
+        return (
+            self._localize_dt(self._start_cutoff())
+            <= local_dt
+            <= self._localize_dt(self._end_cutoff())
+        )
 
     def start_requests(self):
         yield scrapy.Request(
             url=self.past_meetings_url,
             callback=self.parse,
+            errback=self._legistar_failed,
         )
 
     def parse(self, response):
-        current_year = datetime.now().year
-        self._pending_legistar_years = len(range(self.since_year, current_year + 1))
-        yield from super().parse(response)
+        """
+        Request each Legistar year in the scrape window. LegistarSpider.parse
+        stops at the current year, so this also covers next year's meetings.
+        """
+        try:
+            secrets = self._parse_secrets(response)
+        except (IndexError, KeyError):
+            self._add_problem(
+                f"no ASP.NET form fields on {response.url}; Legistar may have "
+                "changed or served a block page"
+            )
+            self._pending_legistar_years = 0
+            primary_request = self._start_primary_if_ready()
+            if primary_request:
+                yield primary_request
+            return
+
+        years = range(self._start_cutoff().year, self._end_cutoff().year + 1)
+        self._pending_legistar_years = len(years)
+        for year in years:
+            yield scrapy.Request(
+                response.url,
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                body=urlencode(
+                    {
+                        **secrets,
+                        "__EVENTTARGET": "ctl00$ContentPlaceHolder1$lstYears",
+                        "ctl00_ContentPlaceHolder1_lstYears_ClientState": (
+                            f'{{"value":"{year}"}}'
+                        ),
+                    }
+                ),
+                callback=self._parse_legistar_events_page,
+                errback=self._legistar_failed,
+                dont_filter=True,
+            )
+
+    def _legistar_failed(self, failure):
+        """
+        Record a failed Legistar request and still go on to the primary site,
+        so a Legistar block doesn't stop the whole run.
+        """
+        self._failed_requests += 1
+        request = getattr(failure, "request", None)
+        url = request.url if request else self.past_meetings_url
+        self._add_problem(f"Legistar request to {url} failed: {failure.value!r}")
+
+        if request is not None and request.callback == self.parse:
+            # The calendar page itself failed, so no year requests were made
+            self._pending_legistar_years = 0
+        else:
+            self._pending_legistar_years = max(0, self._pending_legistar_years - 1)
+
+        primary_request = self._start_primary_if_ready()
+        if primary_request:
+            yield primary_request
 
     def _start_primary_if_ready(self):
         """
-        Start the primary scraper only after all Legistar year/page work is done.
+        Start the primary scraper only after all Legistar year/page work is done,
+        so every Legistar meeting is stored before primary pages are matched.
         """
         if self._pending_legistar_years == 0 and not self._primary_started:
             self._primary_started = True
             return scrapy.Request(
-                url=self._build_primary_url(),
+                self._build_primary_url(),
                 callback=self.parse_primary,
-                meta={"pageindex": 1},
+                errback=self._primary_failed,
+                meta=self._playwright_meta(pageindex=1),
             )
         return None
+
+    def _playwright_meta(self, **meta):
+        """
+        Request meta that loads a www.charlottenc.gov page in the browser.
+        """
+        return {
+            **meta,
+            "playwright": True,
+        }
+
+    def _primary_failed(self, failure):
+        """
+        Record a www.charlottenc.gov page that couldn't be loaded (non-200,
+        timeout, or the check page never cleared) and keep the counters that
+        decide when unmatched Legistar meetings are yielded in step.
+        """
+        request = failure.request
+        self._failed_pages += 1
+        self.logger.warning("Could not load %s: %r", request.url, failure.value)
+
+        if request.callback == self.parse_primary_detail:
+            # parse_primary() counted this detail page as pending
+            self._pending_details -= 1
+        else:
+            if request.meta.get("pageindex", 1) == 1:
+                self._add_problem(f"could not load listing page {request.url}")
+            self._primary_pages_done = True
+        yield from self._maybe_yield_unmatched()
+
+    def _add_problem(self, problem):
+        self.logger.warning(problem)
+        self._problems.append(problem)
+
+    def _on_spider_closed(self, spider, reason):
+        """Report one error per run (sent to Sentry) if something went wrong."""
+        meetings = self.crawler.stats.get_value("item_scraped_count", 0)
+
+        problems = list(self._problems)
+        if self._failed_pages:
+            problems.append(
+                f"{self._failed_pages} www.charlottenc.gov page(s) could not be "
+                "loaded and were skipped"
+            )
+        if reason == "finished" and meetings == 0:
+            problems.append("0 meetings parsed")
+        if not problems:
+            return
+        self._report_error(
+            CharlotteCityError(
+                f"{self.name}: {'; '.join(problems)} (finish_reason={reason}, "
+                f"failed_legistar_requests={self._failed_requests}, "
+                f"failed_pages={self._failed_pages}, "
+                f"meetings={meetings})"
+            )
+        )
+
+    def _report_error(self, exc):
+        """Log and send spider_error (forwarded to Sentry)."""
+        self.logger.error(str(exc))
+        self.crawler.stats.inc_value(f"spider_exceptions/{exc.__class__.__name__}")
+        self.crawler.signals.send_catch_log(
+            signal=signals.spider_error,
+            failure=Failure(exc),
+            response=None,
+            spider=self,
+        )
 
     def parse_primary(self, response):
         """
@@ -158,7 +390,11 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
             yield response.follow(
                 detail_url,
                 callback=self.parse_primary_detail,
-                meta={"summary": summary},
+                errback=self._primary_failed,
+                meta=self._playwright_meta(summary=summary),
+                # A request dropped as a duplicate would never reach a callback
+                # or errback, leaving _pending_details stuck above 0
+                dont_filter=True,
             )
 
         current_page = response.meta.get("pageindex", 1)
@@ -168,7 +404,10 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
         # repeats its last page instead of returning an empty terminating page.
         if response.css("div.list-item-container") and current_page < 50:
             yield scrapy.Request(
-                next_url, callback=self.parse_primary, meta={"pageindex": next_page}
+                next_url,
+                callback=self.parse_primary,
+                errback=self._primary_failed,
+                meta=self._playwright_meta(pageindex=next_page),
             )
         else:
             self._primary_pages_done = True
@@ -352,7 +591,10 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
         legistar_events = self._parse_legistar_events(response)
         self.parse_legistar(legistar_events)
 
-        next_requests = list(self._parse_next_page(response))
+        next_requests = [
+            request.replace(errback=self._legistar_failed)
+            for request in self._parse_next_page(response)
+        ]
         if next_requests:
             yield from next_requests
             return

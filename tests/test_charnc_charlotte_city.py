@@ -20,13 +20,15 @@ TEST_DIR = join(dirname(__file__), "files")
 
 @pytest.fixture
 def legistar_business_item():
-    spider = CharlotteCityCouncilBusinessMeetingsSpider()
     response = file_response(
         join(TEST_DIR, "charnc_charlotte_city_legistar_business.html"),
         url="https://charlottenc.legistar.com/Calendar.aspx",
     )
-    events = spider._parse_legistar_events(response)
-    spider.parse_legistar(events)
+    # The fixture's meeting (6/24/2024) is inside the 2-year window from here
+    with freeze_time("2026-03-31"):
+        spider = CharlotteCityCouncilBusinessMeetingsSpider()
+        events = spider._parse_legistar_events(response)
+        spider.parse_legistar(events)
     start = list(spider._legistar_by_start.keys())[0]
     return spider, start
 
@@ -320,3 +322,28 @@ def test_primary_detail_airport_neighborhood_committee_meeting(
         item["id"] == "charnc_project_public_meetings/202612171800/x/"
         "airport_neighborhood_committee_anc_meeting"
     )
+
+
+def test_scrape_window_two_years_back_one_forward():
+    with freeze_time("2026-03-31 12:00"):
+        spider = CharlotteCityCouncilBusinessMeetingsSpider()
+        assert spider.since_year == 2024
+        assert not spider._is_within_scrape_range(datetime(2024, 3, 30, 23, 59))
+        assert spider._is_within_scrape_range(datetime(2024, 3, 31, 0, 0))
+        assert spider._is_within_scrape_range(datetime(2027, 3, 31, 18, 0))
+        assert not spider._is_within_scrape_range(datetime(2027, 4, 1, 0, 0))
+
+
+def test_legistar_requests_cover_window_years(monkeypatch):
+    response = file_response(
+        join(TEST_DIR, "charnc_charlotte_city_legistar_business.html"),
+        url="https://charlottenc.legistar.com/Calendar.aspx",
+    )
+    with freeze_time("2026-03-31"):
+        spider = CharlotteCityCouncilBusinessMeetingsSpider()
+        # The saved page has no ASP.NET form fields (__VIEWSTATE)
+        monkeypatch.setattr(spider, "_parse_secrets", lambda response: {})
+        requests = list(spider.parse(response))
+    years = [req.body.decode().split("%22value%22%3A%22")[1][:4] for req in requests]
+    assert years == ["2024", "2025", "2026", "2027"]
+    assert spider._pending_legistar_years == 4
