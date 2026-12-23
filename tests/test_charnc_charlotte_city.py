@@ -418,8 +418,9 @@ def test_redirected_year_failure_only_ends_its_own_year():
     )
     with freeze_time("2026-03-31"):
         year_requests = list(spider.parse(calendar))
-    assert len(year_requests) == 2
-    assert spider._pending_legistar_years == 2
+    # 2025, 2026 and LegistarSpider's "Next Year" option, all counted as pending
+    assert len(year_requests) == 3
+    assert spider._pending_legistar_years == 3
 
     year_post = year_requests[0]
     assert year_post.method == "POST"
@@ -436,10 +437,14 @@ def test_redirected_year_failure_only_ends_its_own_year():
 
     results = list(redirected.errback(_FakeFailure(redirected)))
     assert results == []
-    assert spider._pending_legistar_years == 1
+    assert spider._pending_legistar_years == 2
     assert spider._primary_started is False
 
     results = list(year_requests[1].errback(_FakeFailure(year_requests[1])))
+    assert results == []
+    assert spider._primary_started is False
+
+    results = list(year_requests[2].errback(_FakeFailure(year_requests[2])))
     assert len(results) == 1
     assert results[0].callback == spider.parse_primary
     assert spider._pending_legistar_years == 0

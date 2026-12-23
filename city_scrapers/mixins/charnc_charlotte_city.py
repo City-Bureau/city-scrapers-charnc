@@ -119,10 +119,15 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
         )
 
     def parse(self, response):
-        current_year = datetime.now().year
-        self._pending_legistar_years = len(range(self.since_year, current_year + 1))
-        for request in super().parse(response):
-            yield request.replace(errback=self._legistar_year_failed)
+        # Count the requests LegistarSpider actually makes. It adds a "Next Year"
+        # option after the year range, so counting the range would start the
+        # primary scrape before that page loads.
+        requests = [
+            request.replace(errback=self._legistar_year_failed)
+            for request in super().parse(response)
+        ]
+        self._pending_legistar_years = len(requests)
+        yield from requests
 
     def _log_legistar_failure(self, failure):
         request = failure.request
