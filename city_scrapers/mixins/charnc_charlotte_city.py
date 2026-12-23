@@ -115,12 +115,63 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
         yield scrapy.Request(
             url=self.past_meetings_url,
             callback=self.parse,
+            errback=self._legistar_initial_failed,
         )
 
     def parse(self, response):
-        current_year = datetime.now().year
-        self._pending_legistar_years = len(range(self.since_year, current_year + 1))
-        yield from super().parse(response)
+        # Count the requests LegistarSpider actually makes. It adds a "Next Year"
+        # option after the year range, so counting the range would start the
+        # primary scrape before that page loads.
+        try:
+            requests = [
+                request.replace(errback=self._legistar_year_failed)
+                for request in super().parse(response)
+            ]
+        except (IndexError, KeyError):
+            # Not the Legistar calendar form (e.g. an error page served as 200)
+            self.logger.warning("Legistar page has no form state: %s", response.url)
+            requests = []
+        self._pending_legistar_years = len(requests)
+        yield from requests
+        if not requests:
+            primary_request = self._start_primary_if_ready()
+            if primary_request:
+                yield primary_request
+
+    def _log_legistar_failure(self, failure):
+        request = failure.request
+        self.logger.warning(
+            "Legistar request failed: %s %s (%s)",
+            request.method,
+            request.url,
+            failure.getErrorMessage(),
+        )
+
+    def _legistar_initial_failed(self, failure):
+        """
+        The initial Legistar calendar page failed (blocked, down, timed out), so
+        no year requests were made. Move straight on to the primary site.
+        """
+        self._log_legistar_failure(failure)
+        self._pending_legistar_years = 0
+        primary_request = self._start_primary_if_ready()
+        if primary_request:
+            yield primary_request
+
+    def _legistar_year_failed(self, failure):
+        """
+        A year or pagination request failed. Count only that year as done.
+        This errback is used instead of checking the HTTP method because
+        Scrapy retries a redirected POST as a GET that keeps the errback.
+        """
+        self._log_legistar_failure(failure)
+        self._legistar_year_done()
+        primary_request = self._start_primary_if_ready()
+        if primary_request:
+            yield primary_request
+
+    def _legistar_year_done(self):
+        self._pending_legistar_years = max(0, self._pending_legistar_years - 1)
 
     def _start_primary_if_ready(self):
         """
@@ -131,9 +182,34 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
             return scrapy.Request(
                 url=self._build_primary_url(),
                 callback=self.parse_primary,
+                errback=self._primary_page_failed,
                 meta={"pageindex": 1},
             )
         return None
+
+    def _primary_page_failed(self, failure):
+        """Stop paging the primary site and still yield the Legistar meetings."""
+        self.logger.warning(
+            "Primary listing request failed: %s (%s)",
+            failure.request.url,
+            failure.getErrorMessage(),
+        )
+        self._primary_pages_done = True
+        yield from self._maybe_yield_unmatched()
+
+    def _primary_detail_failed(self, failure):
+        """
+        A failed detail page (e.g. a bot challenge 403) must still count as
+        finished. Otherwise _pending_details never reaches zero and the
+        Legistar meetings are never yielded.
+        """
+        self.logger.warning(
+            "Primary detail request failed: %s (%s)",
+            failure.request.url,
+            failure.getErrorMessage(),
+        )
+        self._pending_details -= 1
+        yield from self._maybe_yield_unmatched()
 
     def parse_primary(self, response):
         """
@@ -158,6 +234,7 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
             yield response.follow(
                 detail_url,
                 callback=self.parse_primary_detail,
+                errback=self._primary_detail_failed,
                 meta={"summary": summary},
             )
 
@@ -168,7 +245,10 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
         # repeats its last page instead of returning an empty terminating page.
         if response.css("div.list-item-container") and current_page < 50:
             yield scrapy.Request(
-                next_url, callback=self.parse_primary, meta={"pageindex": next_page}
+                next_url,
+                callback=self.parse_primary,
+                errback=self._primary_page_failed,
+                meta={"pageindex": next_page},
             )
         else:
             self._primary_pages_done = True
@@ -349,15 +429,23 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
         return ""
 
     def _parse_legistar_events_page(self, response):
-        legistar_events = self._parse_legistar_events(response)
-        self.parse_legistar(legistar_events)
-
-        next_requests = list(self._parse_next_page(response))
+        try:
+            legistar_events = self._parse_legistar_events(response)
+            self.parse_legistar(legistar_events)
+            next_requests = [
+                request.replace(errback=self._legistar_year_failed)
+                for request in self._parse_next_page(response)
+            ]
+        except (IndexError, KeyError):
+            # Count an unreadable page (e.g. an error page served as 200) as
+            # done, so the primary scrape still runs
+            self.logger.warning("Could not read Legistar page: %s", response.url)
+            next_requests = []
         if next_requests:
             yield from next_requests
             return
 
-        self._pending_legistar_years -= 1
+        self._legistar_year_done()
 
         primary_request = self._start_primary_if_ready()
         if primary_request:
