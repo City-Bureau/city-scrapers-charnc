@@ -1098,3 +1098,43 @@ def test_calendar_starts_only_once():
     # A stray failure after every page is done doesn't request the calendar again
     started += list(s._legistar_page_failed(_legistar_failure(requests[0])))
     assert len([r for r in started if _is_calendar_request(r)]) == 1
+
+
+def test_legistar_page_without_form_state_starts_calendar():
+    # e.g. Legistar redirects to an error page that is served with HTTP 200
+    s = CharncMeckBocSpider()
+    response = HtmlResponse(
+        url=_CALENDAR_URL, body=b"<html><body>Error</body></html>", encoding="utf-8"
+    )
+    with freeze_time("2026-04-09"):
+        results = list(s.parse(response))
+    assert len(results) == 1 and _is_calendar_request(results[0])
+
+
+def test_unreadable_year_page_counts_as_done():
+    s = CharncMeckBocSpider()
+    s._pending_legistar_pages = 1
+    # A next-page link but no form state: reading the next page raises
+    body = (
+        b'<html><body><a class="rgCurrentPage">1</a>'
+        b"<a href=\"javascript:__doPostBack('ctl00$grid','')\">2</a></body></html>"
+    )
+    response = HtmlResponse(
+        url=_CALENDAR_URL,
+        body=body,
+        encoding="utf-8",
+        request=Request(_CALENDAR_URL, method="POST", body="a=b"),
+    )
+    results = list(s._parse_legistar_events_page(response))
+    assert len(results) == 1 and _is_calendar_request(results[0])
+
+
+def test_calendar_error_does_not_repeat_matched_meetings():
+    with freeze_time("2026-04-09"):
+        s = CharncMeckBocSpider()
+        s.legistar_events = list(_LEGISTAR_FIXTURE)
+        # An earlier calendar page matched and yielded the first event
+        s._matched_legistar_ids.add(id(s.legistar_events[0]))
+        request = Request("https://calendar.mecknc.gov/jsonapi/node/event?page=2")
+        items = list(s._handle_calendar_error(_legistar_failure(request)))
+    assert len(items) == len(_LEGISTAR_FIXTURE) - 1

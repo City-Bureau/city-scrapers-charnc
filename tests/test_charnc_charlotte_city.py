@@ -448,3 +448,37 @@ def test_redirected_year_failure_only_ends_its_own_year():
     assert len(results) == 1
     assert results[0].callback == spider.parse_primary
     assert spider._pending_legistar_years == 0
+
+
+def test_legistar_page_without_form_state_starts_primary():
+    """An error page served as HTTP 200 has no Legistar form, so no year requests
+    can be made. The primary scrape starts instead of the spider stopping."""
+    from scrapy.http import HtmlResponse
+
+    spider = CharlotteCityCouncilCommitteeMeetingsSpider()
+    calendar = HtmlResponse(
+        url=spider.past_meetings_url,
+        body=b"<html><body>Error</body></html>",
+        encoding="utf-8",
+    )
+    results = list(spider.parse(calendar))
+    assert len(results) == 1
+    assert results[0].callback == spider.parse_primary
+
+
+def test_unreadable_year_page_counts_as_done():
+    """A year page without the meetings table (e.g. an error page) counts as done,
+    so the primary scrape still runs."""
+    from scrapy.http import HtmlResponse
+
+    spider = CharlotteCityCouncilCommitteeMeetingsSpider()
+    spider._pending_legistar_years = 1
+    page = HtmlResponse(
+        url=spider.past_meetings_url,
+        body=b"<html><body>Error</body></html>",
+        encoding="utf-8",
+        request=scrapy.Request(spider.past_meetings_url, method="POST", body="a=b"),
+    )
+    results = list(spider._parse_legistar_events_page(page))
+    assert len(results) == 1
+    assert results[0].callback == spider.parse_primary

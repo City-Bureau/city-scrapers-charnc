@@ -122,12 +122,21 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
         # Count the requests LegistarSpider actually makes. It adds a "Next Year"
         # option after the year range, so counting the range would start the
         # primary scrape before that page loads.
-        requests = [
-            request.replace(errback=self._legistar_year_failed)
-            for request in super().parse(response)
-        ]
+        try:
+            requests = [
+                request.replace(errback=self._legistar_year_failed)
+                for request in super().parse(response)
+            ]
+        except (IndexError, KeyError):
+            # Not the Legistar calendar form (e.g. an error page served as 200)
+            self.logger.warning("Legistar page has no form state: %s", response.url)
+            requests = []
         self._pending_legistar_years = len(requests)
         yield from requests
+        if not requests:
+            primary_request = self._start_primary_if_ready()
+            if primary_request:
+                yield primary_request
 
     def _log_legistar_failure(self, failure):
         request = failure.request
@@ -420,13 +429,18 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
         return ""
 
     def _parse_legistar_events_page(self, response):
-        legistar_events = self._parse_legistar_events(response)
-        self.parse_legistar(legistar_events)
-
-        next_requests = [
-            request.replace(errback=self._legistar_year_failed)
-            for request in self._parse_next_page(response)
-        ]
+        try:
+            legistar_events = self._parse_legistar_events(response)
+            self.parse_legistar(legistar_events)
+            next_requests = [
+                request.replace(errback=self._legistar_year_failed)
+                for request in self._parse_next_page(response)
+            ]
+        except (IndexError, KeyError):
+            # Count an unreadable page (e.g. an error page served as 200) as
+            # done, so the primary scrape still runs
+            self.logger.warning("Could not read Legistar page: %s", response.url)
+            next_requests = []
         if next_requests:
             yield from next_requests
             return
