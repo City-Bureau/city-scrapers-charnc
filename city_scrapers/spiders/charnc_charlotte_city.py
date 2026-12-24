@@ -90,6 +90,7 @@ spider_configs = [
         "category_label": "Town Hall",
         "classification": NOT_CLASSIFIED,
         "legistar_bodies": [],
+        "is_main": True,
     },
 ]
 
