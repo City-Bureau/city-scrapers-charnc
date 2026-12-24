@@ -24,7 +24,7 @@ def legistar_business_item():
         join(TEST_DIR, "charnc_charlotte_city_legistar_business.html"),
         url="https://charlottenc.legistar.com/Calendar.aspx",
     )
-    # The fixture's meeting (6/24/2024) is inside the 2-year window from here
+    # The fixture's meeting (6/24/2024) is inside the window (since 2023)
     with freeze_time("2026-03-31"):
         spider = CharlotteCityCouncilBusinessMeetingsSpider()
         events = spider._parse_legistar_events(response)
@@ -324,12 +324,12 @@ def test_primary_detail_airport_neighborhood_committee_meeting(
     )
 
 
-def test_scrape_window_two_years_back_one_forward():
+def test_scrape_window_since_2023_one_year_forward():
     with freeze_time("2026-03-31 12:00"):
         spider = CharlotteCityCouncilBusinessMeetingsSpider()
-        assert spider.since_year == 2024
-        assert not spider._is_within_scrape_range(datetime(2024, 3, 30, 23, 59))
-        assert spider._is_within_scrape_range(datetime(2024, 3, 31, 0, 0))
+        assert spider.since_year == 2023
+        assert not spider._is_within_scrape_range(datetime(2022, 12, 31, 23, 59))
+        assert spider._is_within_scrape_range(datetime(2023, 1, 1, 0, 0))
         assert spider._is_within_scrape_range(datetime(2027, 3, 31, 18, 0))
         assert not spider._is_within_scrape_range(datetime(2027, 4, 1, 0, 0))
 
@@ -345,5 +345,5 @@ def test_legistar_requests_cover_window_years(monkeypatch):
         monkeypatch.setattr(spider, "_parse_secrets", lambda response: {})
         requests = list(spider.parse(response))
     years = [req.body.decode().split("%22value%22%3A%22")[1][:4] for req in requests]
-    assert years == ["2024", "2025", "2026", "2027"]
-    assert spider._pending_legistar_years == 4
+    assert years == ["2023", "2024", "2025", "2026", "2027"]
+    assert spider._pending_legistar_years == 5

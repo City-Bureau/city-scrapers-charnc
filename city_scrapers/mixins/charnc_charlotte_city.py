@@ -141,15 +141,14 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
     }
     default_legistar_address = "600 East 4th Street, Charlotte, NC 28202"
 
-    # Rolling scrape window: meetings from this many years before today through
-    # this many years after today. It moves forward with every run.
-    lookback_years = 2
+    # Scrape window: meetings from Jan 1 of since_year (set in __init__)
+    # through this many years after today. The end moves forward with every run.
     lookahead_years = 1
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # First Legistar year to request (LegistarSpider reads since_year)
-        self.since_year = self._start_cutoff().year
+        # Set after super().__init__(): LegistarSpider sets it to last year
+        self.since_year = 2023
         self._legistar_by_start = defaultdict(list)
         self._pending_details = 0
         self._primary_pages_done = False
@@ -201,9 +200,8 @@ class CharncCharlotteCitySpiderMixin(LegistarSpider, metaclass=CharlotteCityMixi
             return dt.replace(year=dt.year + years, day=28)
 
     def _start_cutoff(self):
-        """Earliest meeting start to scrape: start of the day lookback_years ago."""
-        cutoff = self._shift_years(self._now_local(), -self.lookback_years)
-        return cutoff.replace(hour=0, minute=0, second=0, microsecond=0)
+        """Earliest meeting start to scrape: Jan 1 of since_year."""
+        return datetime(self.since_year, 1, 1)
 
     def _end_cutoff(self):
         """Latest meeting start to scrape: end of the day lookahead_years ahead."""
