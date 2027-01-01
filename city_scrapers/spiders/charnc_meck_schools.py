@@ -76,8 +76,20 @@ class CharncMeckSchoolsSpider(CityScrapersSpider):
         yield scrapy.Request(
             url=self.calendar_public_url,
             callback=self._kickoff,
+            errback=self._kickoff_failed,
             dont_filter=True,
         )
+
+    def _kickoff_failed(self, failure):
+        # The kickoff response itself is never used, so a blocked or failed
+        # cmsk12.org page (Cloudflare has returned 403 since Dec 2026) must
+        # not stop the BoardDocs scrape.
+        self.logger.warning(
+            "Kickoff request failed: %s (%s); continuing with BoardDocs",
+            failure.request.url,
+            failure.getErrorMessage(),
+        )
+        yield from self._kickoff(None)
 
     def _kickoff(self, response):
         # Scrape BoardDocs first so we can determine the cutover date before

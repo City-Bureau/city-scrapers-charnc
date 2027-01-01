@@ -71,6 +71,7 @@ class CharncMeckBocSpider(LegistarSpider):
         self.since_year = 2022
         self.legistar_events = []
         self._pending_legistar_pages = 0
+        self._calendar_started = False
         self._matched_legistar_ids = set()
         self._seen_ids = set()
 
@@ -78,14 +79,26 @@ class CharncMeckBocSpider(LegistarSpider):
     # Legistar collection phase
     # ------------------------------------------------------------------
 
+    def start_requests(self):
+        for url in self.start_urls:
+            yield scrapy.Request(
+                url, callback=self.parse, errback=self._legistar_initial_failed
+            )
+
     def parse(self, response):
         """Override to count pending year pages; fire primary source when all done."""
-        secrets = self._parse_secrets(response)
+        try:
+            secrets = self._parse_secrets(response)
+        except (IndexError, KeyError):
+            # Not the Legistar calendar form (e.g. an error page served as 200)
+            self.logger.warning("Legistar page has no form state: %s", response.url)
+            yield from self._start_calendar()
+            return
         current_year = datetime.now().year
         years = list(range(self.since_year, current_year + 1))
         self._pending_legistar_pages = len(years)
         if not years:
-            yield from self._calendar_request()
+            yield from self._start_calendar()
             return
         for year in years:
             yield scrapy.Request(
@@ -102,22 +115,64 @@ class CharncMeckBocSpider(LegistarSpider):
                     }
                 ),
                 callback=self._parse_legistar_events_page,
+                errback=self._legistar_page_failed,
                 dont_filter=True,
             )
 
     def _parse_legistar_events_page(self, response):
         """Collect Legistar events; fire primary source when all pages are done."""
-        events = self._parse_legistar_events(response)
+        try:
+            events = self._parse_legistar_events(response)
+            next_requests = [
+                request.replace(errback=self._legistar_page_failed)
+                for request in self._parse_next_page(response)
+            ]
+        except (IndexError, KeyError):
+            # Count an unreadable page as done, so the calendar still runs
+            self.logger.warning("Could not read Legistar page: %s", response.url)
+            events, next_requests = [], []
         self.legistar_events.extend(events)
 
-        next_requests = list(self._parse_next_page(response))
         if next_requests:
             self._pending_legistar_pages += len(next_requests)
             yield from next_requests
 
-        self._pending_legistar_pages -= 1
+        yield from self._legistar_page_done()
+
+    def _legistar_page_done(self):
+        self._pending_legistar_pages = max(0, self._pending_legistar_pages - 1)
         if self._pending_legistar_pages == 0:
+            yield from self._start_calendar()
+
+    def _start_calendar(self):
+        """Request the primary calendar once, after all Legistar work is done."""
+        if not self._calendar_started:
+            self._calendar_started = True
             yield from self._calendar_request()
+
+    def _log_legistar_failure(self, failure):
+        request = failure.request
+        self.logger.warning(
+            "Legistar request failed: %s %s (%s)",
+            request.method,
+            request.url,
+            failure.getErrorMessage(),
+        )
+
+    def _legistar_initial_failed(self, failure):
+        """The Legistar calendar page failed (blocked, down, timed out), so no
+        year pages were requested. Go straight to the primary calendar."""
+        self._log_legistar_failure(failure)
+        self._pending_legistar_pages = 0
+        yield from self._start_calendar()
+
+    def _legistar_page_failed(self, failure):
+        """A year or next-page request failed. Count only that page as done, so
+        the primary calendar still runs. A separate errback, not the HTTP method,
+        tells this apart from the initial request: Scrapy follows a redirected
+        POST as a GET that keeps the errback."""
+        self._log_legistar_failure(failure)
+        yield from self._legistar_page_done()
 
     def parse_legistar(self, events):
         """Yield meetings directly from Legistar events.
@@ -229,14 +284,14 @@ class CharncMeckBocSpider(LegistarSpider):
                 "Calendar returned HTTP %s; falling back to Legistar-only",
                 response.status,
             )
-            yield from self.parse_legistar(self.legistar_events)
+            yield from self._yield_unmatched_legistar()
             return
 
         try:
             data = response.json()
         except Exception:
             self.logger.warning("Calendar response was not valid JSON; falling back")
-            yield from self.parse_legistar(self.legistar_events)
+            yield from self._yield_unmatched_legistar()
             return
 
         links = data.get("links", {})
@@ -307,7 +362,7 @@ class CharncMeckBocSpider(LegistarSpider):
 
     def _handle_calendar_error(self, failure):
         self.logger.warning("Calendar request failed: %s", failure)
-        yield from self.parse_legistar(self.legistar_events)
+        yield from self._yield_unmatched_legistar()
 
     def _yield_unmatched_legistar(self):
         """Yield Legistar events that had no matching calendar event."""
